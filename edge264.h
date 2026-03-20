@@ -57,6 +57,20 @@ typedef struct Edge264Frame {
 	int16_t stride_mb;
 	int32_t FrameId;
 	int32_t FrameId_mvc; // second view
+	int32_t FrameNum_abs;
+	int32_t FrameNum_abs_mvc; // second view
+	int32_t PicOrderCnt;
+	int32_t PicOrderCnt_mvc; // second view
+	int32_t AccessUnitId;
+	int32_t AccessUnitId_mvc; // second view
+	int16_t view_id;
+	int16_t view_id_mvc; // second view
+	int8_t temporal_id;
+	int8_t temporal_id_mvc; // second view
+	int8_t anchor_pic_flag;
+	int8_t anchor_pic_flag_mvc; // second view
+	int8_t inter_view_flag;
+	int8_t inter_view_flag_mvc; // second view
 	int16_t frame_crop_offsets[4]; // {top,right,bottom,left}, useful to derive the original frame with 16x16 macroblocks
 	void *return_arg;
 } Edge264Frame;

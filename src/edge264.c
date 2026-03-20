@@ -137,7 +137,201 @@ static int unsup_NAL(Edge264Decoder *dec, Edge264UnrefCb unref_cb, void *unref_a
 	return ENOTSUP;
 }
 
+static inline int queue_oldest_index(i8x16 queue_v) {
+	return __builtin_ctz(movemask(queue_v) | 1 << 16) - 1;
+}
 
+static int describe_queue(const Edge264Decoder *dec, int view, char *dst, size_t cap);
+
+static void queue_remove_entry(int8_t queue[16], int idx) {
+	if (idx < 0 || idx >= 16 || queue[idx] < 0)
+		return;
+	while (idx < 15 && queue[idx + 1] >= 0) {
+		queue[idx] = queue[idx + 1];
+		idx++;
+	}
+	queue[idx] = -1;
+}
+
+static void drop_queued_output_pic(Edge264Decoder *dec, int view, int idx, int pic) {
+	queue_remove_entry(dec->get_frame_queue[view], idx);
+	dec->to_get_frames &= ~(1 << pic);
+	dec->output_frames &= ~(1 << pic);
+}
+
+static void log_stale_orphan_drop(Edge264Decoder *dec, int idx, int pic,
+	int exact_base_idx, int exact_pic, int exact_match_idx)
+{
+	if (dec == NULL || dec->log_cb == NULL || dec->stale_orphan_drop_logs >= 16)
+		return;
+	dec->stale_orphan_drop_logs++;
+	char q0[768] = {0};
+	char q1[768] = {0};
+	describe_queue(dec, 0, q0, sizeof(q0));
+	describe_queue(dec, 1, q1, sizeof(q1));
+	char msg[2048];
+	snprintf(msg, sizeof(msg),
+		"drop_stale_orphan[%u]: drop_base_idx=%d pic=%d au=%d poc=%d fn=%d exact_base_idx=%d exact_pic=%d exact_au=%d exact_poc=%d exact_fn=%d exact_match_idx=%d q0=%s q1=%s",
+		dec->stale_orphan_drop_logs,
+		idx, pic,
+		dec->AccessUnitIds[pic],
+		dec->FieldOrderCnt[0][pic],
+		dec->FrameNums[pic],
+		exact_base_idx,
+		exact_pic,
+		exact_pic >= 0 ? dec->AccessUnitIds[exact_pic] : -1,
+		exact_pic >= 0 ? dec->FieldOrderCnt[0][exact_pic] : INT_MIN,
+		exact_pic >= 0 ? dec->FrameNums[exact_pic] : -1,
+		exact_match_idx,
+		q0, q1);
+	dec->log_cb(msg, dec->log_arg);
+}
+
+static int describe_queue(const Edge264Decoder *dec, int view, char *dst, size_t cap) {
+	int pos = 0;
+	int oldest = queue_oldest_index(dec->get_frame_queue_v[view]);
+	for (int idx = oldest; idx >= 0; idx--) {
+		int pic = dec->get_frame_queue[view][idx];
+		if (pic < 0)
+			continue;
+		int ready = dec->next_deblock_addr[pic] == INT_MAX;
+		pos += snprintf(dst + pos, pos < cap ? cap - pos : 0,
+			"%s[%d:p%d au=%d poc=%d fn=%d v=%d r=%d]",
+			pos ? " " : "",
+			idx, pic,
+			dec->AccessUnitIds[pic],
+			dec->FieldOrderCnt[0][pic],
+			dec->FrameNums[pic],
+			dec->ViewIds[pic],
+			ready);
+		if (pos >= (int)cap)
+			break;
+	}
+	return pos;
+}
+
+static int find_matching_view_slot_detailed(const Edge264Decoder *dec, int view,
+	int32_t access_unit_id, int32_t pic_order_cnt, int32_t frame_num_abs,
+	int *exact_au_idx, int *same_poc_idx, int *same_frame_idx)
+{
+	int oldest = queue_oldest_index(dec->get_frame_queue_v[view]);
+	int fallback_poc = -1;
+	int fallback_frame = -1;
+	if (exact_au_idx)
+		*exact_au_idx = -1;
+	if (same_poc_idx)
+		*same_poc_idx = -1;
+	if (same_frame_idx)
+		*same_frame_idx = -1;
+	for (int idx = oldest; idx >= 0; idx--) {
+		int pic = dec->get_frame_queue[view][idx];
+		if (pic < 0)
+			continue;
+		if (access_unit_id >= 0 && dec->AccessUnitIds[pic] == access_unit_id) {
+			if (exact_au_idx)
+				*exact_au_idx = idx;
+			return idx;
+		}
+		if (fallback_poc < 0 && dec->FieldOrderCnt[0][pic] == pic_order_cnt) {
+			fallback_poc = idx;
+			if (same_poc_idx)
+				*same_poc_idx = idx;
+		}
+		if (fallback_frame < 0 && dec->FrameNums[pic] == frame_num_abs) {
+			fallback_frame = idx;
+			if (same_frame_idx)
+				*same_frame_idx = idx;
+		}
+	}
+	return fallback_poc >= 0 ? fallback_poc : fallback_frame;
+}
+
+static int find_matching_view_slot(const Edge264Decoder *dec, int view,
+	int32_t access_unit_id, int32_t pic_order_cnt, int32_t frame_num_abs)
+{
+	return find_matching_view_slot_detailed(dec, view, access_unit_id, pic_order_cnt,
+		frame_num_abs, NULL, NULL, NULL);
+}
+
+static void log_get_frame_nomatch(Edge264Decoder *dec, int idx0, int pic0) {
+	if (dec == NULL || dec->log_cb == NULL || dec->get_frame_nomatch_logs >= 8)
+		return;
+	dec->get_frame_nomatch_logs++;
+	int exact_match_idx = -1;
+	int poc_match_idx = -1;
+	int frame_match_idx = -1;
+	int chosen_match_idx = find_matching_view_slot_detailed(dec, 1,
+		dec->AccessUnitIds[pic0], dec->FieldOrderCnt[0][pic0], dec->FrameNums[pic0],
+		&exact_match_idx, &poc_match_idx, &frame_match_idx);
+	int first_exact_base_idx = -1;
+	int first_exact_match_idx = -1;
+	int first_fallback_base_idx = -1;
+	int first_fallback_match_idx = -1;
+	int oldest0 = queue_oldest_index(dec->get_frame_queue_v[0]);
+	for (int base_idx = oldest0; base_idx >= 0; base_idx--) {
+		int base_pic = dec->get_frame_queue[0][base_idx];
+		if (base_pic < 0 || dec->next_deblock_addr[base_pic] != INT_MAX)
+			continue;
+		int cand_exact = -1, cand_poc = -1, cand_frame = -1;
+		int match_idx = find_matching_view_slot_detailed(dec, 1, dec->AccessUnitIds[base_pic],
+			dec->FieldOrderCnt[0][base_pic], dec->FrameNums[base_pic],
+			&cand_exact, &cand_poc, &cand_frame);
+		if (cand_exact >= 0 && first_exact_base_idx < 0) {
+			first_exact_base_idx = base_idx;
+			first_exact_match_idx = cand_exact;
+		}
+		if (match_idx >= 0 && first_fallback_base_idx < 0) {
+			first_fallback_base_idx = base_idx;
+			first_fallback_match_idx = match_idx;
+		}
+		if (first_exact_base_idx >= 0 && first_fallback_base_idx >= 0) {
+			break;
+		}
+	}
+	char q0[768] = {0};
+	char q1[768] = {0};
+	describe_queue(dec, 0, q0, sizeof(q0));
+	describe_queue(dec, 1, q1, sizeof(q1));
+	char msg[2048];
+	snprintf(msg, sizeof(msg),
+		"get_frame_nomatch[%u]: base_idx=%d pic=%d au=%d poc=%d fn=%d view=%d chosen_match_idx=%d exact_match_idx=%d poc_match_idx=%d frame_match_idx=%d first_exact_base_idx=%d first_exact_match_idx=%d first_fallback_base_idx=%d first_fallback_match_idx=%d q0=%s q1=%s",
+		dec->get_frame_nomatch_logs,
+		idx0, pic0,
+		dec->AccessUnitIds[pic0],
+		dec->FieldOrderCnt[0][pic0],
+		dec->FrameNums[pic0],
+		dec->ViewIds[pic0],
+		chosen_match_idx,
+		exact_match_idx,
+		poc_match_idx,
+		frame_match_idx,
+		first_exact_base_idx,
+		first_exact_match_idx,
+		first_fallback_base_idx,
+		first_fallback_match_idx,
+		q0, q1);
+	dec->log_cb(msg, dec->log_arg);
+}
+
+
+
+static void edge264_request_stop_threads(Edge264Decoder *dec) {
+	if (dec == NULL || dec->n_threads == 0)
+		return;
+	pthread_mutex_lock(&dec->lock);
+	dec->stop_threads = 1;
+	pthread_cond_broadcast(&dec->task_ready);
+	pthread_cond_broadcast(&dec->task_progress);
+	pthread_cond_broadcast(&dec->task_complete);
+	pthread_mutex_unlock(&dec->lock);
+}
+
+static void edge264_join_threads(Edge264Decoder *dec, int n_threads) {
+	if (dec == NULL)
+		return;
+	for (int i = 0; i < n_threads; i++)
+		pthread_join(dec->threads[i], NULL);
+}
 
 Edge264Decoder *edge264_alloc(int n_threads, Edge264LogCb log_cb, void *log_arg, int log_mbs, Edge264AllocCb alloc_cb, Edge264FreeCb free_cb, void *alloc_arg) {
 	Edge264Decoder *dec = aligned_alloc(64, sizeof(*dec)); // maximal SIMD type alignment used in edge264
@@ -146,9 +340,9 @@ Edge264Decoder *edge264_alloc(int n_threads, Edge264LogCb log_cb, void *log_arg,
 	memset(dec, 0, sizeof(*dec));
 	dec->log_base_us = get_relative_time_us();
 	dec->currPic = dec->basePic = -1;
-	dec->PrevRefFrameNum[0] = dec->PrevRefFrameNum[1] = dec->prevFrameId = -1;
+	dec->PrevRefFrameNum[0] = dec->PrevRefFrameNum[1] = dec->prevFrameId = dec->prevAccessUnitId = -1;
 	dec->taskPics_v = dec->get_frame_queue_v[0] = dec->get_frame_queue_v[1] = set8(-1);
-	dec->n_threads = n_threads;
+	dec->n_threads = 0;
 	dec->alloc_cb = alloc_cb && free_cb ? alloc_cb : internal_alloc;
 	dec->free_cb = alloc_cb && free_cb ? free_cb : internal_free;
 	dec->alloc_arg = alloc_arg;
@@ -226,6 +420,8 @@ Edge264Decoder *edge264_alloc(int n_threads, Edge264LogCb log_cb, void *log_arg,
 		#endif
 		n_threads = min(n_cpus, 16);
 	}
+	n_threads = max(n_threads, 0);
+	dec->n_threads = n_threads;
 	
 	// if multithreading is disabled we are done, otherwise initialize all
 	if (n_threads == 0)
@@ -240,8 +436,8 @@ Edge264Decoder *edge264_alloc(int n_threads, Edge264LogCb log_cb, void *log_arg,
 					if (i == n_threads) {
 						return dec;
 					}
-					while (i-- > 0)
-						pthread_cancel(dec->threads[i]);
+					edge264_request_stop_threads(dec);
+					edge264_join_threads(dec, i);
 					pthread_cond_destroy(&dec->task_complete);
 				}
 				pthread_cond_destroy(&dec->task_progress);
@@ -274,8 +470,8 @@ void edge264_free(Edge264Decoder **pdec) {
 	if (pdec != NULL && (dec = *pdec) != NULL) {
 		*pdec = NULL;
 		if (dec->n_threads) {
-			for (int i = 0; i < dec->n_threads; i++)
-				pthread_cancel(dec->threads[i]);
+			edge264_request_stop_threads(dec);
+			edge264_join_threads(dec, dec->n_threads);
 			pthread_mutex_destroy(&dec->lock);
 			pthread_cond_destroy(&dec->task_ready);
 			pthread_cond_destroy(&dec->task_progress);
@@ -387,12 +583,56 @@ int edge264_get_frame(Edge264Decoder *dec, Edge264Frame *out, int borrow) {
 		return EINVAL;
 	if (dec->n_threads)
 		pthread_mutex_lock(&dec->lock);
-	int idx0 = __builtin_ctz(movemask(dec->get_frame_queue_v[0]) | 1 << 16) - 1;
-	int idx1 = __builtin_ctz(movemask(dec->get_frame_queue_v[1]) | 1 << 16) - 1;
-	int pic0, pic1, res = ENOMSG;
-	if (idx0 >= 0 && dec->next_deblock_addr[pic0 = dec->get_frame_queue[0][idx0]] == INT_MAX &&
-		(dec->ssps.BitDepth_Y == 0 || (idx1 >= 0 && dec->next_deblock_addr[pic1 = dec->get_frame_queue[1][idx1]] == INT_MAX))) {
-		dec->get_frame_queue[0][idx0] = -1;
+	int pic0, pic1 = -1, res = ENOMSG;
+	while (1) {
+		int idx0 = queue_oldest_index(dec->get_frame_queue_v[0]);
+		if (idx0 < 0)
+			break;
+		pic0 = dec->get_frame_queue[0][idx0];
+		if (pic0 < 0 || dec->next_deblock_addr[pic0] != INT_MAX)
+			break;
+		int idx1 = -1;
+		if (dec->ssps.BitDepth_Y != 0) {
+			int exact_idx = -1, poc_idx = -1, frame_idx = -1;
+			idx1 = find_matching_view_slot_detailed(dec, 1, dec->AccessUnitIds[pic0],
+				dec->FieldOrderCnt[0][pic0], dec->FrameNums[pic0],
+				&exact_idx, &poc_idx, &frame_idx);
+			if (exact_idx < 0) {
+				int first_exact_base_idx = -1;
+				int first_exact_pic = -1;
+				int first_exact_match_idx = -1;
+				for (int base_idx = idx0 - 1; base_idx >= 0; base_idx--) {
+					int base_pic = dec->get_frame_queue[0][base_idx];
+					if (base_pic < 0 || dec->next_deblock_addr[base_pic] != INT_MAX)
+						continue;
+					int cand_exact = -1;
+					find_matching_view_slot_detailed(dec, 1,
+						dec->AccessUnitIds[base_pic],
+						dec->FieldOrderCnt[0][base_pic],
+						dec->FrameNums[base_pic],
+						&cand_exact, NULL, NULL);
+					if (cand_exact >= 0) {
+						first_exact_base_idx = base_idx;
+						first_exact_pic = base_pic;
+						first_exact_match_idx = cand_exact;
+						break;
+					}
+				}
+				if (first_exact_base_idx >= 0) {
+					log_stale_orphan_drop(dec, idx0, pic0, first_exact_base_idx, first_exact_pic, first_exact_match_idx);
+					drop_queued_output_pic(dec, 0, idx0, pic0);
+					continue;
+				}
+				log_get_frame_nomatch(dec, idx0, pic0);
+				goto done;
+			}
+			pic1 = dec->get_frame_queue[1][idx1];
+			if (pic1 < 0 || dec->next_deblock_addr[pic1] != INT_MAX) {
+				log_get_frame_nomatch(dec, idx0, pic0);
+				goto done;
+			}
+		}
+		queue_remove_entry(dec->get_frame_queue[0], idx0);
 		memcpy(out, &dec->out, sizeof(*out)); // GCC-14 crashes on dec->out = format
 		int top = dec->out.frame_crop_offsets[0];
 		int left = dec->out.frame_crop_offsets[3];
@@ -406,21 +646,46 @@ int edge264_get_frame(Edge264Decoder *dec, Edge264Frame *out, int borrow) {
 		out->samples[1] = dec->samples_buffers[pic0] + offC;
 		out->samples[2] = dec->samples_buffers[pic0] + offC + (dec->out.stride_C >> 1);
 		out->FrameId = dec->FrameIds[pic0];
+		out->FrameNum_abs = dec->FrameNums[pic0];
+		out->PicOrderCnt = minw(dec->FieldOrderCnt[0][pic0], dec->FieldOrderCnt[1][pic0]);
+		out->AccessUnitId = dec->AccessUnitIds[pic0];
+		out->view_id = dec->ViewIds[pic0];
+		out->temporal_id = dec->TemporalIds[pic0];
+		out->anchor_pic_flag = dec->AnchorPicFlags[pic0];
+		out->inter_view_flag = dec->InterViewFlags[pic0];
+		out->samples_mvc[0] = out->samples_mvc[1] = out->samples_mvc[2] = NULL;
+		out->FrameId_mvc = -1;
+		out->FrameNum_abs_mvc = -1;
+		out->PicOrderCnt_mvc = INT_MIN;
+		out->AccessUnitId_mvc = -1;
+		out->view_id_mvc = -1;
+		out->temporal_id_mvc = -1;
+		out->anchor_pic_flag_mvc = 0;
+		out->inter_view_flag_mvc = 0;
 		out->return_arg = (void *)((uintptr_t)1 << pic0);
 		if (idx1 >= 0) {
-			dec->get_frame_queue[1][idx1] = -1;
+			queue_remove_entry(dec->get_frame_queue[1], idx1);
 			assert(dec->to_get_frames & dec->output_frames & 1 << pic1);
 			dec->to_get_frames ^= 1 << pic1;
 			out->samples_mvc[0] = dec->samples_buffers[pic1] + offY;
 			out->samples_mvc[1] = dec->samples_buffers[pic1] + offC;
 			out->samples_mvc[2] = dec->samples_buffers[pic1] + offC + (dec->out.stride_C >> 1);
 			out->FrameId_mvc = dec->FrameIds[pic1];
+			out->FrameNum_abs_mvc = dec->FrameNums[pic1];
+			out->PicOrderCnt_mvc = minw(dec->FieldOrderCnt[0][pic1], dec->FieldOrderCnt[1][pic1]);
+			out->AccessUnitId_mvc = dec->AccessUnitIds[pic1];
+			out->view_id_mvc = dec->ViewIds[pic1];
+			out->temporal_id_mvc = dec->TemporalIds[pic1];
+			out->anchor_pic_flag_mvc = dec->AnchorPicFlags[pic1];
+			out->inter_view_flag_mvc = dec->InterViewFlags[pic1];
 			out->return_arg = (void *)((uintptr_t)1 << pic0 | (uintptr_t)1 << pic1);
 		}
 		res = 0;
 		if (!borrow)
 			dec->output_frames &= ~(uintptr_t)out->return_arg;
+		break;
 	}
+done:
 	if (dec->n_threads)
 		pthread_mutex_unlock(&dec->lock);
 	return res;

@@ -363,6 +363,10 @@ typedef struct Edge264Decoder {
 	int8_t hH; // last decoded timestamp hours, 0..23
 	int8_t mM; // last decoded timestamp minutes, 0..59
 	int8_t sS; // last decoded timestamp seconds, 0..59
+	int16_t view_id; // MVC view_id, 0 for base view
+	int8_t temporal_id; // temporal identifier parsed from MVC prefix/extension
+	int8_t anchor_pic_flag; // anchor access unit flag for current view component
+	int8_t inter_view_flag; // whether current view component may be used for inter-view prediction
 	int32_t FrameNum; // value for the current incomplete frame, unaffected by mmco5
 	int32_t PrevRefFrameNum[2]; // one per view
 	int32_t idr_pic_id; // value for the last slice, used for detecting new frames
@@ -370,6 +374,7 @@ typedef struct Edge264Decoder {
 	int32_t prevPicOrderCnt[2]; // one per view
 	int32_t TopFieldOrderCnt; // value for the current incomplete frame, unaffected by mmco5
 	int32_t BottomFieldOrderCnt;
+	int32_t prevAccessUnitId; // monotonic AU identifier used to pair MVC view components
 	Edge264SeqParameterSet sps;
 	Edge264SeqParameterSet ssps;
 	Edge264PicParameterSet PPS[4];
@@ -384,6 +389,11 @@ typedef struct Edge264Decoder {
 	uint32_t prev_long_term_frames; // state of long_term_frames for both views before current frame
 	int32_t FrameNums[32]; // signed to be used along FieldOrderCnt in initial reference ordering
 	int32_t FrameIds[32]; // unique identifiers for each frame, incremented in decoding order
+	int32_t AccessUnitIds[32]; // AU identifiers shared by view components of the same primary coded picture
+	int16_t ViewIds[32]; // MVC view_id for each decoded frame slot
+	int8_t TemporalIds[32];
+	int8_t AnchorPicFlags[32];
+	int8_t InterViewFlags[32];
 	union { int8_t get_frame_queue[2][16]; i8x16 get_frame_queue_v[2]; }; // FIFO with insertion at 0 for both views, and empty slots having value -1
 	union { int8_t LongTermFrameIdx[32]; i8x16 LongTermFrameIdx_v[2]; };
 	union { int8_t prev_LongTermFrameIdx[32]; i8x16 prev_LongTermFrameIdx_v[2]; }; // state of LongTermFrameIdx before current frame
@@ -403,6 +413,11 @@ typedef struct Edge264Decoder {
 	uint64_t log_base_us; // timestamp of decoder initialization
 	Edge264LogCb log_cb;
 	void *log_arg;
+	uint8_t stop_threads;
+	uint8_t get_frame_nomatch_logs;
+	uint8_t access_unit_assign_logs;
+	uint8_t stale_orphan_drop_logs;
+	uint8_t reorder_trigger_logs;
 	uint16_t log_pos; // next writing position in log_buf
 	char log_buf[9416];
 } Edge264Decoder;
